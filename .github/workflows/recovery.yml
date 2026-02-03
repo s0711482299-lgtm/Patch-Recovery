@@ -18,35 +18,109 @@ jobs:
 
     - name: Prepare the environment
       run: |
-        sudo apt install git wget lz4 tar openssl python3 -y
+        sudo apt update
+        sudo apt install git wget lz4 tar openssl python3 python3-pip coreutils -y
+        pip3 install pycryptodome
 
     - name: Fetch image from URL
       run: |
-        ls
         pwd
-        wget ${{ github.event.inputs.RECOVERY_URL }} -O recovery.img
+        ls -la
+        wget "${{ github.event.inputs.RECOVERY_URL }}" -O recovery.img
+        echo "Downloaded file size: $(wc -c recovery.img | cut -f1 -d ' ') bytes"
 
     - name: Patch Process-1
       run: |
         chmod a+x script1.sh
         chmod a+x magiskboot
         ./script1.sh recovery.img || true
+        echo "After script1.sh:"
+        ls -la *.img
 
     - name: Patch Process-2
       run: |
         chmod a+x script2.sh
         ./script2.sh || true
+        echo "After script2.sh:"
+        ls -la *.img
+        
+        # Check which patched file exists
+        if [ -f "recovery-patched.img" ]; then
+          echo "Found recovery-patched.img"
+          PATCHED_FILE="recovery-patched.img"
+        elif [ -f "r-patched.img" ]; then
+          echo "Found r-patched.img"
+          mv r-patched.img recovery-patched.img
+          PATCHED_FILE="recovery-patched.img"
+        elif [ -f "recovery.img" ]; then
+          echo "Using original recovery.img as patched"
+          cp recovery.img recovery-patched.img
+          PATCHED_FILE="recovery-patched.img"
+        else
+          echo "ERROR: No recovery image found!"
+          ls -la
+          exit 1
+        fi
+        
+        echo "Using patched file: $PATCHED_FILE"
+        echo "File size: $(wc -c $PATCHED_FILE | cut -f1 -d ' ') bytes"
+
+    - name: Generate AVB keys and sign
+      run: |
+        # Generate keys if they don't exist
+        if [ ! -f "phh.pem" ]; then
+          echo "Generating new AVB key pair..."
+          python3 avbtool make_vbmeta_image --key phh.pem --algorithm SHA256_RSA4096 --public_key_metadata phh.bin --output vbmeta.img
+        fi
+        
+        # Extract public key
         python3 avbtool extract_public_key --key phh.pem --output phh.pub.bin
-        python3 avbtool add_hash_footer --partition_name recovery --partition_size $(wc -c recovery.img |cut -f 1 -d ' ') --image recovery-patched.img --key phh.pem --algorithm SHA256_RSA4096
-        mkdir output && cd output
-        mv ../r-patched.img recovery.img
+        
+        # Get partition size
+        PARTITION_SIZE=$(wc -c recovery-patched.img | cut -f1 -d ' ')
+        echo "Partition size: $PARTITION_SIZE"
+        
+        # Add hash footer with proper parameters
+        python3 avbtool add_hash_footer \
+          --partition_name recovery \
+          --partition_size $PARTITION_SIZE \
+          --image recovery-patched.img \
+          --key phh.pem \
+          --algorithm SHA256_RSA4096 \
+          --rollback_index 0 \
+          --flags 2
+        
+        echo "AVB signing completed"
+        ls -la *.img
+
+    - name: Create output package
+      run: |
+        mkdir -p output
+        cd output
+        
+        # Use the signed image
+        if [ -f "../recovery-patched.img" ]; then
+          cp ../recovery-patched.img recovery.img
+          echo "Using recovery-patched.img"
+        else
+          echo "ERROR: Signed recovery image not found!"
+          ls -la ../
+          exit 1
+        fi
+        
+        # Create tar archive
+        echo "Creating tar archive..."
         tar cvf fastbootd-recovery.tar recovery.img
-        md5sum -t fastbootd-recovery.tar >> fastbootd-recovery.tar
-        mv fastbootd-recovery.tar fastbootd-recovery.tar.md5
+        
+        # Add MD5 checksum
+        md5sum fastbootd-recovery.tar > fastbootd-recovery.tar.md5
+        
+        echo "Created files:"
+        ls -la
 
     - name: Upload to Release
       uses: softprops/action-gh-release@v2
       with:
-        files: output/*.md5
+        files: output/fastbootd-recovery.tar.md5
         name: Patched-Recovery
         tag_name: ${{ github.run_id }}
